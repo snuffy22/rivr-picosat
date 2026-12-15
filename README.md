@@ -59,6 +59,8 @@ push and pop contexts, and query models and failed assumptions.
 
 ## Performance on x86-64
 
+### Full suite against GCC -O2
+
 Across 334 [SATLIB](https://www.cs.ubc.ca/~hoos/SATLIB/benchm.html) formulas,
 the standalone rivr port took **126.70 seconds** and the original PicoSAT 965
 C solver took **123.15 seconds**. Bounded model checking accounted for
@@ -69,7 +71,7 @@ GCC 14.2.0 and both rivr builds targeted baseline x86-64 (SSE2) with `-O2`.
 Positive percentages mean the standalone port took longer than C. Percentages
 use unrounded totals.
 
-| SATLIB family | Cases | GCC | Initial rivr | Standalone rivr | Standalone vs. GCC |
+| SATLIB family | Cases | GCC | Initial rivr | rivr `0a2f6dfa` | `0a2f6dfa` vs. GCC |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | Blocks World | 7 | 0.208 | 0.228 | 0.228 | +9.57% |
 | Bounded model checking | 13 | 4.571 | 5.172 | 7.509 | +64.25% |
@@ -92,6 +94,26 @@ model satisfied every clause in its input. The [per-input timings](benchmarks/sa
 list the filenames, exit codes and wall times in microseconds. To reproduce
 the two random 3-SAT workloads, remove the `%` line and everything after it
 from each file before running PicoSAT.
+
+### Compiler history on 17 SATLIB formulas
+
+The latest tested compiler, [PR #27](https://github.com/rxrbln/rivr/pull/27),
+used **4.41% fewer cycles** than its parent `0a2f6dfa` across these 17 inputs.
+Bounded model checking (BMC) used 6.93% fewer cycles and pigeonhole used
+1.54% more. The total was still 2.08% above `d8db5813`.
+
+| rivr commit | BMC cycles (13) | Pigeonhole cycles (4) | Total cycles | Total instructions |
+| --- | ---: | ---: | ---: | ---: |
+| [d8db5813](https://github.com/rxrbln/rivr/commit/d8db5813a576aab7a8f27145bb78c456cfe48579) | 24.460 | 11.346 | 35.806 | 51.921 |
+| [0a2f6dfa](https://github.com/rxrbln/rivr/commit/0a2f6dfa80e69249152bc6f6e01264f7e95cadd1) | 26.865 | 11.373 | 38.237 | 51.586 |
+| [d266fce2](https://github.com/snuffy22/rivr/commit/d266fce25eff739c6dd7df99c69c54b2484b0df8) (PR #27) | 25.002 | 11.547 | 36.549 | 50.046 |
+
+Counts are in **billions**. Each build ran once per input on CPU 12 of the
+same VM. [Per-input counters](benchmarks/picosat-perf-x86-64.csv) come from
+`perf stat` in user mode. Rebuilding the same solver with each compiler
+at `-O2` and passing `lib/sys/x86-64.rv` and `lib/std.rv` explicitly reproduced
+all three measured executables byte for byte. The 334-case wall times above
+use the standalone Makefile and cover rivr through `0a2f6dfa`.
 
 ## License
 
