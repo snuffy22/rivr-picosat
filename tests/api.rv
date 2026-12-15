@@ -1,0 +1,82 @@
+// PicoSAT 965 incremental API. The expected results are from the C solver.
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import picosat.solver;
+
+fn show(*i32 lits) {
+    for (isize i = 0; lits[i] != 0; i += 1)
+        printf("%d ", lits[i]);
+    printf("0\n");
+}
+
+fn assumptions(*PicoSAT ps) {
+    picosat_add_arg(ps, -1, -2, 0);
+    picosat_add_arg(ps, -2, -3, 0);
+    picosat_add_arg(ps, -3, -4, 0);
+    picosat_add_arg(ps, 5, 0);
+    for (i32 i = 1; i <= 5; i += 1)
+        picosat_assume(ps, i);
+}
+
+fn main() {
+    *PicoSAT ps = picosat_init();
+    picosat_add_arg(ps, 1, 2, 0);
+    i32 outer = picosat_push(ps);
+    picosat_add_arg(ps, -1, 0);
+    i32 inner = picosat_push(ps);
+    picosat_add_arg(ps, -2, 0);
+    printf("nested %d %d %d\n", outer, inner, picosat_context(ps));
+    printf("unsat %d\n", picosat_sat(ps, -1));
+    printf("failed %d %d\n", picosat_failed_context(ps, outer), picosat_failed_context(ps, inner));
+    printf("pop %d\n", picosat_pop(ps));
+    printf("sat %d\n", picosat_sat(ps, -1));
+    printf("model %d %d\n", picosat_deref(ps, 1), picosat_deref(ps, 2));
+    printf("pop %d\n", picosat_pop(ps));
+    printf("sat %d\n", picosat_sat(ps, -1));
+    picosat_simplify(ps);
+    printf("sat %d\n", picosat_sat(ps, -1));
+    picosat_reset(ps);
+
+    // Grow the literal table repeatedly while the implication chain is live.
+    ps = picosat_init();
+    const i32 last = 4096;
+    picosat_add_arg(ps, 1, 0);
+    for (i32 i = 1; i < last; i += 1)
+        picosat_add_arg(ps, -i, i + 1, 0);
+    printf("chain %d\n", picosat_sat(ps, -1));
+    printf("chain model %d %d %d\n", picosat_deref(ps, last), picosat_deref_toplevel(ps, last - 1),
+        picosat_variables(ps));
+    picosat_assume(ps, -last);
+    printf("chain new %d\n", picosat_sat(ps, -1));
+    printf("failed %d\n", picosat_failed_assumption(ps, -last));
+    printf("chain again %d\n", picosat_sat(ps, -1));
+    picosat_reset(ps);
+
+    ps = picosat_init();
+    assumptions(ps);
+    printf("conflicts %d\n", picosat_sat(ps, -1));
+    show(picosat_failed_assumptions(ps));
+    show(picosat_mus_assumptions(ps, null, null, 0));
+    printf("mus state %d\n", picosat_res(ps));
+    picosat_reset(ps);
+
+    // Each result adds a blocking clause and restores all assumptions.
+    ps = picosat_init();
+    assumptions(ps);
+    while true {
+        *i32 subset = picosat_next_maximal_satisfiable_subset_of_assumptions(ps);
+        if (subset == null)
+            break;
+        show(subset);
+    }
+    picosat_reset(ps);
+
+    // The union of minimal correcting sets preserves the assumption signs.
+    ps = picosat_init();
+    picosat_add_arg(ps, -1, 2, 0);
+    picosat_assume(ps, 1);
+    picosat_assume(ps, -2);
+    show(picosat_humus(ps, null, null));
+    picosat_reset(ps);
+}

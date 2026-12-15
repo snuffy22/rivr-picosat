@@ -1,0 +1,47 @@
+// rivr - allocation, I/O and process time for PicoSAT
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std.alloc;
+import std.io;
+import std.str;
+import std.string;
+import std.sys;
+
+pub fn *u8 malloc(usize n) return alloc(n as i64);
+
+pub fn *u8 realloc(*u8 p, usize old_bytes, usize new_bytes) {
+    if new_bytes == 0 {
+        free(p);
+        return null;
+    }
+    *u8 q = malloc(new_bytes);
+    if q != null {
+        mem_copy(q, p, min(old_bytes, new_bytes) as isize);
+        free(p);
+    }
+    q
+}
+
+pub fn memset(*u8 p, i32 value, usize n) {
+    mem_set(p, value as u8, n as isize);
+}
+
+pub fn memcpy(*u8 dst, *u8 src, usize n) {
+    mem_copy(dst, src, n as isize);
+}
+
+pub fn strcpy(*u8 dst, *u8 src) {
+    mem_copy(dst, src, strlen(src) as isize + 1);
+}
+
+pub fn i32 isdigit(i32 c) return (c >= '0' && c <= '9') as i32;
+
+pub fn fputs(*u8 s, i32 fd) {
+    write_all(fd as i64, s, strlen(s) as isize);
+}
+
+pub fn fputc(i32 c, i32 fd) {
+    u8 byte = c as u8;
+    write_all(fd as i64, &byte, sizeof(byte));
+}

@@ -1,0 +1,22 @@
+nested 3 4 4
+unsat 20
+failed 1 1
+pop 3
+sat 10
+model -1 1
+pop 0
+sat 10
+sat 10
+chain 10
+chain model 1 1 4096
+chain new 20
+failed 1
+chain again 10
+conflicts 20
+1 2 0
+1 2 0
+mus state 20
+1 5 3 0
+1 5 4 0
+5 4 2 0
+1 -2 0

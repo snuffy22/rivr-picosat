@@ -1,0 +1,645 @@
+// PicoSAT 965 command line, from app.c and main.c
+// Copyright (c) 2006 - 2015 Armin Biere, Johannes Kepler University (MIT)
+// Copyright (C) 2026 René Rebe <rene@exactco.de>
+// SPDX-License-Identifier: GPL-2.0-only
+
+import std;
+import std.bufio;
+import std.proc;
+import std.signal;
+import std.string;
+import std.vector;
+import picosat.solver;
+
+const []*u8 USAGE = [
+    "usage: picosat [ <option> ... ] [ <input> ]\n",
+    "\n",
+    "where <option> is one of the following\n",
+    "\n",
+    "  -h           print this command line option summary and exit\n",
+    "  --version    print version and exit\n",
+    "  --config     print build configuration and exit\n",
+    "\n",
+    "  -v           enable verbose output\n",
+    "  -f           ignore invalid header\n",
+    "  -n           do not print satisfying assignment\n",
+    "  -p           print formula in DIMACS format and exit\n",
+    "  --plain      disable preprocessing (failed literal probing)\n",
+    "  -a <lit>     start with an assumption\n",
+    "  -l <limit>   set decision limit (no limit per default)\n",
+    "  -L <limit>   set time limit in seconds (no limit per default)\n",
+    "  -P <limit>   set propagation limit (no limit per default)\n",
+    "  -i [0-3]     [0-3]=[FALSE,TRUE,JWH,RAND] initial phase (default 2=JWH)\n",
+    "  -s <seed>    set random number generator seed (default 0)\n",
+    "  -o <output>  set output file (<stdout> per default)\n",
+    "  -t <trace>   generate compact proof trace file\n",
+    "  -T <trace>   generate extended proof trace file\n",
+    "  -r <trace>   generate reverse unit propagation proof file\n",
+    "  -R <trace>   generate reverse unit propagation proof file incrementally\n",
+    "  -c <core>    generate clausal core file in DIMACS format\n",
+    "  -V <core>    generate file listing core variables\n",
+    "  -U <core>    generate file listing used variables\n",
+    "  -A <core>    generate file listing failed assumptions\n",
+    "\n",
+    "  --all        enumerate all solutions\n",
+    "  --partial    generate and print only partial assignment\n",
+    "\n",
+    "and <input> is an optional input file in DIMACS format.\n",
+];
+
+struct Options {
+    bool plain, force, quiet, partial, formula, all;
+    i32 verbose, phase, decisions, seconds;
+    i64 propagations;
+    u32 seed;
+    *u8 input_name, output_name, compact, extended, rup, core, variables, failed;
+    *Vec<i32> assumptions;
+}
+
+Options opts;
+*PicoSAT solver;
+i64 input, output, incremental, input_pid;
+**u8 envp;
+
+struct Dimacs {
+    *Reader reader;
+    Str block;
+    isize pos;
+    i32 line;
+
+    fn i32 next() {
+        if pos == block.n {
+            if (!reader.chunk(&block))
+                return -1;
+            pos = 0;
+        }
+        u8 ch = block.p[pos];
+        pos += 1;
+        if (ch == '\n')
+            line += 1;
+        ch as i32
+    }
+
+    fn i32 token() {
+        while true {
+            i32 ch = next();
+            if (ch == 'c')
+                while (ch >= 0 && ch != '\n')
+                    ch = next();
+            else if (!is_space(ch as u8))
+                return ch;
+        }
+        -1
+    }
+
+    // Like getc in the original parser, consume the byte after the number.
+    fn i32 number(i32 ch, bool header) {
+        if (header)
+            while (is_space(ch as u8))
+                ch = next();
+        if (!is_digit(ch as u8))
+            return -1;
+        i32 n;
+        while is_digit(ch as u8) {
+            i32 digit = ch - '0';
+            if (n > (2147483647 - digit) / 10)
+                return -1;
+            n = n * 10 + digit;
+            ch = next();
+        }
+        if (header && !is_space(ch as u8))
+            return -1;
+        n
+    }
+
+    fn *u8 parse() {
+        *u8 invalid = "missing or invalid 'p cnf <variables> <clauses>' header";
+        line = 1;
+        if (token() != 'p' || !is_space(next() as u8))
+            return invalid;
+        i32 ch = next();
+        while (is_space(ch as u8))
+            ch = next();
+        if (ch != 'c' || next() != 'n' || next() != 'f' || !is_space(next() as u8))
+            return invalid;
+        i32 vars = number(next(), true);
+        if (vars < 0)
+            return invalid;
+        i32 clauses = number(next(), true);
+        if (clauses < 0)
+            return invalid;
+        if (opts.verbose != 0)
+            fprintf(output, "c parsed header 'p cnf %d %d'\n", vars, clauses);
+        picosat_adjust(solver, vars);
+        if (incremental >= 0)
+            picosat_set_incremental_rup_file(solver, incremental as i32, vars, clauses);
+
+        i32 lit;
+        while true {
+            ch = token();
+            if (ch < 0)
+                break;
+            bool negative = ch == '-';
+            if (negative)
+                ch = next();
+            lit = number(ch, false);
+            if (lit < 0)
+                return "expected number";
+            if (clauses == 0 && !opts.force)
+                return "too many clauses";
+            if (lit > vars && !opts.force)
+                return "maximal variable index exceeded";
+            if (lit == 0)
+                clauses -= 1;
+            picosat_add(solver, if (negative) -lit else lit);
+        }
+        if (lit != 0)
+            return "trailing 0 missing";
+        if (clauses != 0 && !opts.force)
+            return "clause missing";
+        null
+    }
+}
+
+fn print_assignment() {
+    const isize width = 80;
+    i32 n = picosat_variables(solver);
+    String line;
+    line.push('v');
+    for (i32 i = 1; i <= n + 1; i += 1) {
+        i32 lit = 0;
+        if i <= n {
+            i32 sign = if (opts.partial) picosat_deref_partial(solver, i) else picosat_deref(solver,
+                i);
+            if (opts.partial && sign == 0)
+                continue;
+            lit = if (sign > 0) i else -i;
+        }
+        isize start = line.len();
+        line.push(' ');
+        line.append_i64(lit as i64);
+        if line.len() >= width {
+            line.set_len(start);
+            fprintf(output, "%s\n", line.c());
+            line.clear();
+            line.append("v ");
+            line.append_i64(lit as i64);
+        }
+    }
+    fprintf(output, "%s\n", line.c());
+}
+
+// Adding the first blocking literal invalidates the model.
+fn block_solution(*Vec<i8> signs) {
+    i32 n = picosat_variables(solver);
+    signs.clear();
+    for (i32 i = 1; i <= n; i += 1)
+        signs.push(picosat_deref(solver, i) as i8);
+    for (i32 i = 1; i <= n; i += 1)
+        picosat_add(solver, if (*signs.at((i - 1) as isize) > 0) -i else i);
+    picosat_add(solver, 0);
+}
+
+fn write_core_variables(*PicoSAT ps, i32 fd) {
+    i32 count, n = picosat_variables(ps);
+    for (i32 i = 1; i <= n; i += 1) {
+        if picosat_corelit(ps, i) != 0 {
+            fprintf(fd as i64, "%d\n", i);
+            count += 1;
+        }
+    }
+    if (opts.verbose != 0)
+        fprintf(output, "c found and wrote %d core variables\n", count);
+}
+
+fn write_failed_assumptions(*PicoSAT ps, i32 fd) {
+    i32 count;
+    for (isize i = 0; i < opts.assumptions.len(); i += 1) {
+        i32 lit = *opts.assumptions.at(i);
+        if picosat_failed_assumption(ps, lit) != 0 {
+            fprintf(fd as i64, "%d\n", lit);
+            count += 1;
+        }
+    }
+    if (opts.verbose != 0)
+        fprintf(output, "c found and wrote %d failed assumptions\n", count);
+}
+
+fn i64 create(*u8 name) return open(name, O_WRONLY | O_CREAT | O_TRUNC, 0o666);
+
+// Pass the opened file to the filter on stdin or stdout, keeping paths out of the shell.
+fn i64 filter(*u8 name, *u8 cmd, bool compress, *i64 child) {
+    i64 fd = if (compress) create(name) else open(name);
+    if (fd < 0)
+        return fd;
+    defer close(fd);
+    [2]i32 fds;
+    if (pipe(&fds[0]) < 0)
+        return -1;
+    i64 pid = fork();
+    if pid == 0 {
+        i64 src = if (compress) fds[0] as i64 else fd;
+        i64 dst = if (compress) fd else fds[1] as i64;
+        if (dup2(src, stdin) < 0 || dup2(dst, stdout) < 0)
+            exit(127);
+        close(fd);
+        close(fds[0] as i64);
+        close(fds[1] as i64);
+        [3]*u8 args = [cmd, "-c", null];
+        execvp(cmd, &args[0], envp);
+        exit(127);
+    }
+    close(fds[if (compress) 0 else 1] as i64);
+    i64 stream = fds[if (compress) 1 else 0] as i64;
+    if pid < 0 {
+        close(stream);
+        return pid;
+    }
+    *child = pid;
+    stream
+}
+
+fn finish(i64 fd, i64 pid) {
+    close(fd);
+    if pid > 0 {
+        i32 status;
+        while waitpid(pid, &status, 0) == -4 {}
+    }
+}
+
+fn write_to_file(*u8 name, *u8 kind, fn (*PicoSAT, i32) writer) {
+    if (name == null)
+        return;
+    bool zipped = Str(name).ends_with(Str(".gz"));
+    i64 pid, fd = if (zipped) filter(name, "gzip", true, &pid) else create(name);
+    if fd < 0 {
+        fprintf(output, "*** picosat: can not write to '%s'\n", name);
+        return;
+    }
+    if (opts.verbose != 0)
+        fprintf(output, "c\nc writing %s%s to '%s'\n", if (zipped) "gzipped " else "", kind, name);
+    writer(solver, fd as i32);
+    finish(fd, pid);
+}
+
+fn write_proof() {
+    write_to_file(opts.compact, "compact trace", picosat_write_compact_trace);
+    write_to_file(opts.extended, "extended trace", picosat_write_extended_trace);
+    if (incremental < 0)
+        write_to_file(opts.rup, "rup trace", picosat_write_rup_trace);
+    write_to_file(opts.core, "clausal core", picosat_write_clausal_core);
+    write_to_file(opts.variables, "variable core", write_core_variables);
+    write_to_file(opts.failed, "failed assumptions", write_failed_assumptions);
+}
+
+const []i64 signals = [SIGINT, SIGSEGV, SIGABRT, SIGTERM, SIGXCPU, SIGXFSZ];
+[countof(signals)]SigAction saved;
+i64 deadline_sec, deadline_nsec;
+
+fn catch_signal(i32 sig) {
+    signal_default(sig as i64);
+    fprintf(output, "c \nc *** CAUGHT SIGNAL %d ***\nc \n", sig);
+    picosat_stats(solver);
+    fprintf(output, "c \nc *** CAUGHT SIGNAL %d ***\nc \n", sig);
+    kill(getpid(), sig as i64);
+    exit(128 + sig as i64);
+}
+
+fn handlers(bool install) {
+    // SA_NODEFER lets the handler re-raise the signal. Linux x86-64 requires
+    // SA_RESTORER even for a handler that never returns to the interrupted code.
+    const usize SA_NODEFER = 0x40000000, SA_RESTORER = 0x04000000;
+    SigAction act = { .handler = catch_signal as usize, .flags = SA_NODEFER | SA_RESTORER };
+    for (isize i = 0; i < countof(signals); i += 1) {
+        if (install)
+            sigaction(signals[i], &act, &saved[i]);
+        else
+            sigaction(signals[i], &saved[i], null);
+    }
+}
+
+// Check the wall clock at PicoSAT's regular interrupt points.
+fn i32 interrupt(*u8 unused) {
+    i64 sec, nsec;
+    clock_gettime(CLOCK_MONOTONIC, &sec, &nsec);
+    if (sec < deadline_sec || (sec == deadline_sec && nsec < deadline_nsec))
+        return 0;
+    if (opts.verbose != 0)
+        fprintf(output, "c \nc *** TIME LIMIT OF %d SECONDS REACHED ***\nc \n", opts.seconds);
+    1
+}
+
+fn bool open_input(*u8 name) {
+    if opts.input_name != null {
+        fprintf(output, "*** picosat: multiple input files '%s' and '%s'\n", opts.input_name, name);
+        return false;
+    }
+    opts.input_name = name;
+    Str path(name);
+    bool gz = path.ends_with(Str(".gz")), compressed = gz || path.ends_with(Str(".bz2"));
+    if (compressed)
+        input = filter(name, if (gz) "gunzip" else "bzcat", false, &input_pid);
+    else
+        input = open(name);
+    if (input < 0)
+        fprintf(output, "*** picosat: can not read %sinput file '%s'\n",
+            if (compressed) "compressed " else "", name);
+    input >= 0
+}
+
+fn bool file_option(*u8 flag, *u8 value) {
+    **u8 dst;
+    *u8 kind;
+    switch flag {
+    case "-o":
+        dst = &opts.output_name;
+        kind = "output";
+    case "-t":
+        dst = &opts.compact;
+        kind = "compact trace";
+    case "-T":
+        dst = &opts.extended;
+        kind = "extended trace";
+    case "-r", "-R":
+        dst = &opts.rup;
+        kind = "RUP trace";
+    case "-c":
+        dst = &opts.core;
+        kind = "clausal core";
+    case "-V":
+        dst = &opts.variables;
+        kind = "variable core";
+    case "-A":
+        dst = &opts.failed;
+        kind = "failed assumptions";
+    default:
+        fprintf(output, "*** picosat: unknown command line option '%s' (try '-h')\n", flag);
+        return false;
+    }
+    if *dst != null {
+        fprintf(output, "*** picosat: multiple %s files '%s' and '%s'\n", kind, *dst, flag);
+        return false;
+    }
+    if value == null {
+        fprintf(output, "*** picosat: argument ot '%s' missing\n", flag);
+        return false;
+    }
+    if flag[1] == 'o' {
+        i64 fd = create(value);
+        if fd < 0 {
+            fprintf(output, "*** picosat: can not write output file '%s'\n", value);
+            return false;
+        }
+        output = fd;
+    } else if flag[1] == 'R' {
+        incremental = create(value);
+        if incremental < 0 {
+            fprintf(output, "*** picosat: can not write to '%s'\n", value);
+            return false;
+        }
+    }
+    *dst = value;
+    true
+}
+
+// PicoSAT accepts a decimal prefix as atoi and atoll do.
+fn i64 decimal(*u8 value) {
+    Str s = Str(value).trim_left();
+    isize i;
+    if (s.n > 0 && (s.p[0] == '+' || s.p[0] == '-'))
+        i = 1;
+    while (i < s.n && is_digit(s.p[i]))
+        i += 1;
+    i64 v, bool ok = s.slice(0, i).to_i64();
+    if (ok) v else 0
+}
+
+fn bool options(isize argc, **u8 argv) {
+    opts.phase = 2;
+    opts.decisions = -1;
+    opts.propagations = -1;
+    for (isize i = 1; i < argc; i += 1) {
+        *u8 arg = argv[i];
+        switch arg {
+        case "-h":
+            for (isize j = 0; j < countof(USAGE); j += 1)
+                fprintf(output, "%s", USAGE[j]);
+            return false;
+        case "--version":
+            fprintf(output, "%s\n", picosat_version());
+            return false;
+        case "--config":
+            fprintf(output, "%s\n", picosat_config());
+            return false;
+        case "-v":
+            opts.verbose += 1;
+        case "--plain":
+            opts.plain = true;
+        case "-f":
+            opts.force = true;
+        case "-n":
+            opts.quiet = true;
+        case "--partial":
+            opts.partial = true;
+        case "-p":
+            opts.formula = true;
+        case "--all":
+            opts.all = true;
+        case "-l", "-L", "-P", "-i", "-a", "-s":
+            i += 1;
+            if i == argc {
+                fprintf(output, "*** picosat: argument to '%s' missing\n", arg);
+                return false;
+            }
+            *u8 value = argv[i];
+            i64 v = decimal(value);
+            switch arg[1] {
+            case 'l':
+                opts.decisions = v as i32;
+            case 'L':
+                opts.seconds = v as i32;
+                if opts.seconds <= 0 {
+                    fprintf(output, "*** picosat: invalid '-L' argument\n");
+                    return false;
+                }
+            case 'P':
+                opts.propagations = v;
+            case 'i':
+                if value[0] < '0' || value[0] > '3' || value[1] != 0 {
+                    fprintf(output, "*** picosat: invalid argument to '-i'\n");
+                    return false;
+                }
+                opts.phase = v as i32;
+            case 'a':
+                if v as i32 == 0 {
+                    fprintf(output, "*** picosat: argument to '-a' zero\n");
+                    return false;
+                }
+                opts.assumptions.push(v as i32);
+            case 's':
+                opts.seed = v as u32;
+            }
+        default:
+            if arg[0] == '-' {
+                i += 1;
+                if (!file_option(arg, if (i < argc) argv[i] else null))
+                    return false;
+            } else if !open_input(arg) {
+                return false;
+            }
+        }
+    }
+    if opts.all && opts.partial {
+        fprintf(output, "*** picosat: can not combine '--all' and '--partial'");
+        return false;
+    }
+    if (opts.input_name == null)
+        opts.input_name = "<stdin>";
+    true
+}
+
+fn configure() {
+    if opts.seconds > 0 {
+        clock_gettime(CLOCK_MONOTONIC, &deadline_sec, &deadline_nsec);
+        deadline_sec += opts.seconds as i64;
+        picosat_set_interrupt(solver, null, interrupt);
+    }
+    if (opts.output_name != null)
+        picosat_set_output(solver, output as i32);
+    picosat_set_verbosity(solver, opts.verbose);
+    picosat_set_plain(solver, opts.plain as i32);
+    bool verbose = opts.verbose != 0;
+    if (verbose)
+        fprintf(output, "c\n");
+    if opts.compact != null || opts.extended != null || (opts.rup != null && incremental < 0) ||
+            opts.core != null || opts.variables != null {
+        if (verbose)
+            fprintf(output, "c tracing proof\n");
+        picosat_enable_trace_generation(solver);
+    }
+    if opts.phase != 0 {
+        if (verbose)
+            fprintf(output, "c using %d as default phase\n", opts.phase);
+        picosat_set_global_default_phase(solver, opts.phase);
+    }
+    if opts.propagations >= 0 {
+        if (verbose)
+            fprintf(output, "c propagation limit of %d propagations\n", opts.propagations);
+        picosat_set_propagation_limit(solver, opts.propagations as u64);
+    }
+    if opts.partial {
+        if (verbose)
+            fprintf(output, "c saving original clauses for partial assignment\n");
+        picosat_save_original_clauses(solver);
+    }
+    if (verbose)
+        fprintf(output, "c\nc parsing %s\n", opts.input_name);
+}
+
+fn i32 solve() {
+    i64 solutions;
+    Vec<i8> signs;
+    bool verbose = opts.verbose != 0;
+    while true {
+        for (isize i = 0; i < opts.assumptions.len(); i += 1) {
+            i32 lit = *opts.assumptions.at(i);
+            picosat_assume(solver, lit);
+            if (verbose)
+                fprintf(output, "c assumption %d\n", lit);
+        }
+        if opts.formula {
+            picosat_print(solver, output as i32);
+            return 0;
+        }
+        if verbose {
+            fprintf(output, "c initialized %d variables\n", picosat_variables(solver));
+            fprintf(output, "c found %d non trivial clauses\n",
+                picosat_added_original_clauses(solver));
+        }
+        picosat_set_seed(solver, opts.seed);
+        if (verbose)
+            fprintf(output, "c\nc random number generator seed %u\n", opts.seed);
+
+        i32 res = picosat_sat(solver, opts.decisions);
+        switch res {
+        case 20:
+            if (opts.all)
+                fprintf(output, "s SOLUTIONS %d\n", solutions);
+            else
+                fprintf(output, "s UNSATISFIABLE\n");
+            write_proof();
+        case 10:
+            if opts.all {
+                solutions += 1;
+                if (verbose)
+                    fprintf(output, "c\nc solution %d\nc\n", solutions);
+            }
+            if (!opts.all || !opts.quiet)
+                fprintf(output, "s SATISFIABLE\n");
+            if (!opts.quiet)
+                print_assignment();
+            if opts.all {
+                block_solution(&signs);
+                continue;
+            }
+        default:
+            fprintf(output, "s UNKNOWN\n");
+            if (opts.all && verbose)
+                fprintf(output, "c\nc limit reached after %d solutions\n", solutions);
+        }
+        return res;
+    }
+    0
+}
+
+fn cleanup() {
+    if (incremental >= 0)
+        close(incremental);
+    if (input > stdin)
+        finish(input, input_pid);
+    if (output != stdout)
+        close(output);
+}
+
+fn isize main(isize argc, **u8 argv) {
+    f64 start = picosat_time_stamp();
+    envp = &argv[argc + 1];
+    input = stdin;
+    output = stdout;
+    incremental = -1;
+    Vec<i32> assumptions;
+    opts.assumptions = &assumptions;
+    defer cleanup();
+    if (!options(argc, argv))
+        return 0;
+    bool verbose = opts.verbose != 0;
+    if verbose {
+        fprintf(output, "c PicoSAT SAT Solver Version %s\n", picosat_version());
+        fprintf(output, "c %s\nc %s\n", picosat_copyright(), picosat_config());
+    }
+    solver = picosat_init();
+    defer picosat_reset(solver);
+    if (verbose)
+        handlers(true);
+    picosat_enter(solver);
+    configure();
+    Reader reader(input);
+    Dimacs parser;
+    parser.reader = &reader;
+    *u8 err = parser.parse();
+    i32 res;
+    if err != null {
+        fprintf(output, "%s:%d: %s\n", opts.input_name, parser.line, err);
+    } else {
+        res = solve();
+        if verbose {
+            fprintf(output, "c\n");
+            picosat_stats(solver);
+            fprintf(output, "c %.1f seconds total run time\n", picosat_time_stamp() - start);
+        }
+    }
+    picosat_leave(solver);
+    if (verbose)
+        handlers(false);
+    res as isize
+}
