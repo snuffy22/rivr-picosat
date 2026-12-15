@@ -57,6 +57,42 @@ models, failed assumptions, limits, cores, proofs and malformed input.
 [The API test](tests/api.rv) shows how to import the solver, add clauses,
 push and pop contexts, and query models and failed assumptions.
 
+## Performance on x86-64
+
+Across 334 [SATLIB](https://www.cs.ubc.ca/~hoos/SATLIB/benchm.html) formulas,
+the standalone rivr port took **126.70 seconds** and the original PicoSAT 965
+C solver took **123.15 seconds**. Bounded model checking accounted for
+2.94 seconds of the 3.55-second gap.
+
+The table shows total wall time in seconds on an AMD Ryzen 9 7950X Linux VM.
+GCC 14.2.0 and both rivr builds targeted baseline x86-64 (SSE2) with `-O2`.
+Positive percentages mean the standalone port took longer than C. Percentages
+use unrounded totals.
+
+| SATLIB family | Cases | GCC | Initial rivr | Standalone rivr | Standalone vs. GCC |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Blocks World | 7 | 0.208 | 0.228 | 0.228 | +9.57% |
+| Bounded model checking | 13 | 4.571 | 5.172 | 7.509 | +64.25% |
+| Graph coloring (flat200-479) | 100 | 0.885 | 0.892 | 0.901 | +1.81% |
+| Parity (par16) | 10 | 0.406 | 0.421 | 0.421 | +3.76% |
+| Pigeonhole (hole6–9) | 4 | 1.991 | 2.303 | 2.234 | +12.18% |
+| Random 3-SAT (uf250-1065) | 100 | 27.364 | 28.452 | 27.654 | +1.06% |
+| Random 3-UNSAT (uuf250-1065) | 100 | 87.728 | 91.521 | 87.751 | +0.03% |
+| **Total** | **334** | **123.152** | **128.989** | **126.698** | **+2.88%** |
+
+The GCC and initial rivr times come from the original port comparison,
+where the two solvers produced identical output on every formula. The
+standalone build used [rivr 0a2f6dfa](https://github.com/rxrbln/rivr/commit/0a2f6dfa80e69249152bc6f6e01264f7e95cadd1)
+and ran separately on CPU 12. Each solver ran once per input, including
+startup and parsing. VM timings can vary, and the cause of the large
+bounded model checking gap remains unclear.
+
+All 334 standalone results agreed with C (230 SAT, 104 UNSAT). Each SAT
+model satisfied every clause in its input. The [per-input timings](benchmarks/satlib-x86-64.csv)
+list the filenames, exit codes and wall times in microseconds. To reproduce
+the two random 3-SAT workloads, remove the `%` line and everything after it
+from each file before running PicoSAT.
+
 ## License
 
 The rivr port is licensed under [GPL-2.0-only](COPYING). The original
